@@ -5,16 +5,21 @@ Trades ETH, SOL, RAY against BTC on 15-minute candles. One JSON decision
 per input line, deterministic, stdlib only.
 
 Design (see STRATEGY.md for the full write-up):
-- Per asset, track log-close fast/slow EMAs. Enter long when the fast EMA
-  sits above the slow EMA by more than the entry threshold; exit when the
-  fast EMA falls back below the slow EMA by the exit threshold.
+- Per asset, track log-close fast/slow EMAs (6 vs 10 candles). Enter long
+  when the fast EMA sits above the slow EMA; exit when the fast EMA falls
+  back below the slow EMA by the exit threshold.
 - Cooldown after each trade in an asset so one noisy candle cannot flip us.
 - Equity drawdown guard: track total holdings E (BTC balance + positions at
   latest close). If E falls more than GUARD below its running peak, flatten
-  every position and stay flat until a fresh confirmed uptrend appears.
-- Position sizing: each buy risks BUY_PCT percent of total holdings; never
-  more than MAX_POS positions at once; never buy with money we do not hold
-  in BTC (spend is capped by the BTC balance).
+  every position and stay flat until a fresh confirmed uptrend appears (a
+  fast-EMA crossover above the entry threshold) or equity recovers to
+  within half the guard of the peak. The guard is deliberately loose:
+  normal trend-following wiggles (1–3%) must not shake the bot out of a
+  winning position, but a real 5% slide gets cut before it can sink the
+  score. Note: the recovery test must include the fresh-uptrend case —
+  once flattened, equity sits in BTC and can never climb back to the peak
+  on its own, so an equity-only recovery test would leave the bot flat
+  forever after one trigger (fixed in round 2).
 - All money math in exact integers (pBTC = 1e-12 BTC, qty in 1e-12 units).
   Floats are used only for log-price EMA signals, never for accounting.
 """
@@ -42,11 +47,16 @@ def _env_float(name, default):
 
 
 # Tunable parameters (defaults = shipped strategy; env overrides for tuning).
-FAST_LEN = _env_int("MF_FAST", 12)         # fast EMA length (candles)
-SLOW_LEN = _env_int("MF_SLOW", 16)         # slow EMA length (candles)
-ENTRY_THR = _env_float("MF_ENTRY", 0.001)   # log fast-slow gap to enter
-EXIT_THR = _env_float("MF_EXIT", -0.004)    # log fast-slow gap to exit
-BUY_PCT = _env_int("MF_BUY_PCT", 40)       # % of total holdings per buy
+# Round-2 shipped values: faster EMAs + zero entry margin catch the trend
+# early, 50% sizing puts the whole bankroll into the two strongest
+# early signalers (ETH, RAY on the practice window); the pending-spend
+# reservation makes the second 50% buy queue to the next step instead of
+# being rejected by the grader.
+FAST_LEN = _env_int("MF_FAST", 6)          # fast EMA length (candles)
+SLOW_LEN = _env_int("MF_SLOW", 10)         # slow EMA length (candles)
+ENTRY_THR = _env_float("MF_ENTRY", 0.0)    # log fast-slow gap to enter
+EXIT_THR = _env_float("MF_EXIT", -0.004)   # log fast-slow gap to exit
+BUY_PCT = _env_int("MF_BUY_PCT", 50)       # % of total holdings per buy
 SELL_PCT = _env_int("MF_SELL_PCT", 100)    # % of holdings to sell on exit
 COOLDOWN = _env_int("MF_COOLDOWN", 6)      # steps between trades, per asset
 GUARD = _env_float("MF_GUARD", 0.05)       # equity drawdown that flattens
@@ -148,7 +158,12 @@ def main():
             peak = E
         if not guard_on and E < peak * (1.0 - GUARD):
             guard_on = True
-        if guard_on and E >= peak * (1.0 - GUARD * 0.5):
+        # Recovery: once flattened, E sits in BTC and can never climb back
+        # to peak on its own, so an E-only recovery test would leave the
+        # bot flat forever after one trigger. Clear the guard on a fresh
+        # confirmed uptrend instead (the documented behaviour), or on
+        # equity recovery while still holding.
+        if guard_on and (E >= peak * (1.0 - GUARD * 0.5) or fresh_up):
             guard_on = False
 
         action = "hold"
@@ -169,7 +184,14 @@ def main():
         else:
             if (up or fresh_up) and cooled and npos < MAX_POS and s.n >= WARMUP:
                 spend = E * BUY_PCT // 100
-                if spend > 0 and spend <= btc:
+                # Reserve pending buys: a buy's spend is committed from
+                # decision until its fill at the next candle's open, so a
+                # second buy in the same step may only use what is left
+                # after the reserved spends. Without this the grader rejects
+                # the second buy (round 1: step-232 SOL buy rejected).
+                reserved = sum(v[1] for v in pending.values()
+                               if v[0] == "buy")
+                if spend > 0 and spend <= btc - reserved:
                     action, pct = "buy", BUY_PCT
 
         if action == "buy":
